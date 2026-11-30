@@ -234,7 +234,7 @@ func (s *Server) execute(line string) (string, bool) {
 			if errors.Is(err, link.ErrNotFound) || errors.Is(err, link.ErrExpired) {
 				return "ERR not_found", false
 			}
-			s.logger.Error("resolve link", "error", err)
+			s.logger.Error("resolve link", "error_type", fmt.Sprintf("%T", err))
 			return "ERR internal", false
 		}
 		return "OK " + result.Target, false
