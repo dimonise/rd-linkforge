@@ -3,11 +3,14 @@ package shortid
 import (
 	"fmt"
 	"io"
+	"sync"
 )
 
 const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
+// CodeGenerator generates short codes and is safe for concurrent use.
 type CodeGenerator struct {
+	mu      sync.Mutex
 	random  io.Reader
 	counter uint16
 }
@@ -19,6 +22,9 @@ func NewCodeGenerator(random io.Reader) *CodeGenerator {
 }
 
 func (g *CodeGenerator) Next() (string, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
 	var buf [3]byte
 
 	if _, err := io.ReadFull(g.random, buf[:]); err != nil {

@@ -144,16 +144,15 @@ func (s *Server) accept() {
 	}
 }
 
-func scanLine(data []byte, atEOF bool) (int, []byte, error) {
+func scanLine(data []byte, _ bool) (int, []byte, error) {
 	if i := bytes.IndexByte(data, '\n'); i >= 0 {
 		return i + 1, bytes.TrimSuffix(data[:i], []byte{'\r'}), nil
 	}
+
 	if len(data) >= 4096 {
 		return 0, nil, errLineTooLong
 	}
-	if atEOF {
-		return 0, nil, nil
-	}
+
 	return 0, nil, nil
 }
 
@@ -235,7 +234,7 @@ func (s *Server) execute(line string) (string, bool) {
 			if errors.Is(err, link.ErrNotFound) || errors.Is(err, link.ErrExpired) {
 				return "ERR not_found", false
 			}
-			s.logger.Error("resolve link", "error", err)
+			s.logger.Error("resolve link", "error_type", fmt.Sprintf("%T", err))
 			return "ERR internal", false
 		}
 		return "OK " + result.Target, false
