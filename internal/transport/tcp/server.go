@@ -144,16 +144,15 @@ func (s *Server) accept() {
 	}
 }
 
-func scanLine(data []byte, atEOF bool) (int, []byte, error) {
+func scanLine(data []byte, _ bool) (int, []byte, error) {
 	if i := bytes.IndexByte(data, '\n'); i >= 0 {
 		return i + 1, bytes.TrimSuffix(data[:i], []byte{'\r'}), nil
 	}
+
 	if len(data) >= 4096 {
 		return 0, nil, errLineTooLong
 	}
-	if atEOF {
-		return 0, nil, nil
-	}
+
 	return 0, nil, nil
 }
 

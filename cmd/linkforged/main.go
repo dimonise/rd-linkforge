@@ -44,7 +44,7 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 		return 2
 	}
 
-	if *dbPath == "" || flags.NArg() != 0 {
+	if strings.TrimSpace(*dbPath) == "" || flags.NArg() != 0 {
 		fmt.Fprintln(stderr, "usage: linkforged -db FILE")
 		return 2
 	}
@@ -98,19 +98,32 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 		tcp.WithLogger(logger),
 	)
 
-	if err := srv.Start(ctx); err != nil {
+	return runResolver(ctx, srv, logger, len(links), stderr)
+}
+
+func runResolver(
+	ctx context.Context,
+	srv transport.Server,
+	logger *slog.Logger,
+	linkCount int,
+	stderr io.Writer,
+) int {
+	if err := srv.Start(context.Background()); err != nil {
 		fmt.Fprintf(stderr, "start resolver: %v\n", err)
 		return 1
 	}
 
 	logger.Info("resolver started",
 		"addr", srv.Addr(),
-		"links", len(links),
+		"links", linkCount,
 	)
 
 	<-ctx.Done()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(
+		context.Background(),
+		shutdownTimeout,
+	)
 	defer cancel()
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {

@@ -7,12 +7,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/skskuzan/rd-linkforge/internal/transport"
+	"github.com/skskuzan/rd-linkforge/internal/transport/tcp"
 
 	"github.com/skskuzan/rd-linkforge/internal/link"
 	"github.com/skskuzan/rd-linkforge/internal/linkio"
@@ -79,6 +83,12 @@ func TestRunFailures(t *testing.T) {
 	}{
 		{
 			name:     "missing db",
+			wantCode: 2,
+			wantText: "usage:",
+		},
+		{
+			name:     "whitespace only db",
+			args:     []string{"-db", "   "},
 			wantCode: 2,
 			wantText: "usage:",
 		},
@@ -170,6 +180,47 @@ func TestRunFailures(t *testing.T) {
 			t.Errorf("code = %d, stderr = %q", code, stderr.String())
 		}
 	})
+}
+
+func TestRunInvalidSecretRedaction(t *testing.T) {
+	credentials := map[string]string{
+		"LF_PG_DSN":     "postgres://user:pg-test-password@localhost/test",
+		"LF_MONGO_URI":  "mongodb://user:mongo-test-password@localhost:27017",
+		"LF_JWT_SECRET": "short-secret",
+	}
+
+	db := testDatabase(t, nil)
+	var stderr bytes.Buffer
+
+	code := run(
+		context.Background(),
+		[]string{"-db", db},
+		testEnv(t, credentials),
+		&stderr,
+	)
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1", code)
+	}
+
+	if !strings.Contains(stderr.String(), "invalid configuration:") {
+		t.Error("expected configuration error")
+	}
+
+	for key, value := range credentials {
+		if strings.Contains(stderr.String(), value) {
+			t.Errorf("%s leaked into stderr", key)
+		}
+	}
+
+	for _, password := range []string{
+		"pg-test-password",
+		"mongo-test-password",
+	} {
+		if strings.Contains(stderr.String(), password) {
+			t.Error("database password leaked into stderr")
+		}
+	}
 }
 
 type observedLog struct {
@@ -355,5 +406,141 @@ func TestRunLifecycle(t *testing.T) {
 	if err == nil {
 		conn.Close()
 		t.Error("server still accepts connections")
+	}
+}
+
+type blockingResolver struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingResolver) Resolve(
+	ctx context.Context,
+	code string,
+) (link.Link, error) {
+	close(r.entered)
+
+	select {
+	case <-ctx.Done():
+		return link.Link{}, ctx.Err()
+
+	case <-r.release:
+		if err := ctx.Err(); err != nil {
+			return link.Link{}, err
+		}
+
+		return link.Link{
+			Code:   code,
+			Target: "https://go.dev",
+		}, nil
+	}
+}
+
+type observedShutdownServer struct {
+	transport.Server
+	shutdownStarted chan struct{}
+}
+
+func (s *observedShutdownServer) Shutdown(ctx context.Context) error {
+	close(s.shutdownStarted)
+	return s.Server.Shutdown(ctx)
+}
+
+func TestRunInFlightResolveDuringShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	resolver := &blockingResolver{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(resolver.release)
+		})
+	}
+	defer release()
+
+	srv := &observedShutdownServer{
+		Server: tcp.NewServer(
+			"127.0.0.1:0",
+			resolver,
+		),
+		shutdownStarted: make(chan struct{}),
+	}
+
+	logs := &observedLog{
+		started: make(chan struct{}),
+	}
+
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
+	done := make(chan int, 1)
+
+	go func() {
+		done <- runResolver(ctx, srv, logger, 0, logs)
+	}()
+
+	select {
+	case <-logs.started:
+	case code := <-done:
+		t.Fatalf("server exited early: %d", code)
+	case <-time.After(5 * time.Second):
+		t.Fatal("server startup timeout")
+	}
+
+	conn, err := net.DialTimeout(
+		"tcp",
+		srv.Addr(),
+		time.Second,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if err := conn.SetDeadline(
+		time.Now().Add(5 * time.Second),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.WriteString(conn, "RESOLVE abc\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-resolver.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Resolve did not start")
+	}
+
+	cancel()
+
+	select {
+	case <-srv.shutdownStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not start")
+	}
+
+	release()
+
+	response, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if response != "OK https://go.dev\n" {
+		t.Errorf("response = %q, want successful Resolve", response)
+	}
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("exit code = %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown timeout")
 	}
 }
