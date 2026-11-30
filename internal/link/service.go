@@ -10,18 +10,27 @@ import (
 	"github.com/skskuzan/rd-linkforge/internal/base62"
 )
 
-// Service supports concurrent Resolve calls if Shorten and Delete are not running.
-// Shorten and Delete are not safe for concurrent use.
+// Service supports concurrent Resolve, List and Delete calls when the store
+// and cache support concurrent use. Shorten is also safe for concurrent use
+// when a code generator is configured. A custom clock must be concurrency-safe.
 type Service struct {
-	store  Store
-	cache  Cache
-	now    func() time.Time
-	nextID uint64
+	store     Store
+	cache     Cache
+	now       func() time.Time
+	nextID    uint64
+	generator CodeGenerator
 }
 
 var _ Shortener = (*Service)(nil)
 
 type Option func(*Service)
+
+const maxCodeAttempts = 3
+
+// CodeGenerator hands out random short codes and is safe for concurrent use.
+type CodeGenerator interface {
+	Next() (string, error)
+}
 
 type Cache interface {
 	Get(code string) (Link, bool)
@@ -32,6 +41,14 @@ type Cache interface {
 func WithCache(c Cache) Option {
 	return func(s *Service) {
 		s.cache = c
+	}
+}
+
+// WithCodeGenerator makes Shorten use generated codes and leave ID assignment
+// to the store.
+func WithCodeGenerator(g CodeGenerator) Option {
+	return func(s *Service) {
+		s.generator = g
 	}
 }
 
@@ -72,7 +89,13 @@ func (s *Service) Shorten(ctx context.Context, req ShortenRequest) (Link, error)
 		return Link{}, ErrEmptyOwner
 	}
 
-	l, err := New(s.nextID, req.Target)
+	var id uint64
+
+	if s.generator == nil {
+		id = s.nextID
+	}
+
+	l, err := New(id, req.Target)
 	if err != nil {
 		return Link{}, err
 	}
@@ -118,23 +141,41 @@ func (s *Service) Shorten(ctx context.Context, req ShortenRequest) (Link, error)
 			return Link{}, fmt.Errorf("create link: %w", err)
 		}
 
-		s.nextID++
+		if s.generator == nil {
+			s.nextID++
+		}
 
 		return created, nil
 	}
 
-	for attempt := 0; attempt < 3; attempt++ {
-		l.ID = s.nextID
-		l.Code = base62.EncodeWidth(l.ID, 6)
+	for attempt := 0; attempt < maxCodeAttempts; attempt++ {
+		if s.generator != nil {
+			code, err := s.generator.Next()
+			if err != nil {
+				return Link{}, fmt.Errorf("generate link code: %w", err)
+			}
+
+			l.ID = 0
+			l.Code = code
+		} else {
+			l.ID = s.nextID
+			l.Code = base62.EncodeWidth(l.ID, 6)
+		}
 
 		created, err := s.store.Create(ctx, l)
 		if err == nil {
-			s.nextID++
+			if s.generator == nil {
+				s.nextID++
+			}
+
 			return created, nil
 		}
 
 		if errors.Is(err, ErrAliasTaken) {
-			s.nextID++
+			if s.generator == nil {
+				s.nextID++
+			}
+
 			continue
 		}
 
