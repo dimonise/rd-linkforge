@@ -1,4 +1,3 @@
-
 FROM golang:1.25-bookworm AS build
 
 WORKDIR /src
@@ -10,6 +9,6 @@ FROM gcr.io/distroless/static:nonroot
 
 COPY --from=build /linkforged /linkforged
 
-EXPOSE 7070
+EXPOSE 7070 8080
 
 ENTRYPOINT ["/linkforged"]

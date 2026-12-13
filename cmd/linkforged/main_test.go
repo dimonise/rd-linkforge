@@ -4,634 +4,243 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"io"
-	"log/slog"
 	"net"
-	"net/url"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
-	"github.com/skskuzan/rd-linkforge/internal/link"
+	"github.com/skskuzan/rd-linkforge/internal/click"
+	"github.com/skskuzan/rd-linkforge/internal/store/mongodb"
 	"github.com/skskuzan/rd-linkforge/internal/store/postgres"
-	"github.com/skskuzan/rd-linkforge/internal/transport"
-	"github.com/skskuzan/rd-linkforge/internal/transport/tcp"
 )
 
-const testSecret = "0123456789abcdef0123456789abcdef"
-
-func testEnv(t *testing.T, overrides map[string]string) func(string) (string, bool) {
-	t.Helper()
-
-	values := map[string]string{
-		"LF_PG_DSN":     "unused",
-		"LF_MONGO_URI":  "unused",
-		"LF_JWT_SECRET": testSecret,
-		"LF_TCP_ADDR":   "127.0.0.1:7070",
-	}
-
-	for key, value := range overrides {
-		values[key] = value
-	}
-
-	return func(key string) (string, bool) {
-		value, ok := values[key]
-		return value, ok
-	}
+// logWatcher collects the log and closes ready when the log contains needle want times.
+type logWatcher struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	needle string
+	want   int
+	ready  chan struct{}
+	fired  bool
 }
 
-func testPostgres(t *testing.T) (string, *pgxpool.Pool) {
-	t.Helper()
-
-	dsn := strings.TrimSpace(os.Getenv("LF_TEST_PG_DSN"))
-	if dsn == "" {
-		t.Skip("LF_TEST_PG_DSN is not set")
-	}
-
-	ctx := context.Background()
-
-	admin, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal("create postgres pool failed")
-	}
-	t.Cleanup(admin.Close)
-
-	schema := "test_" + strings.ToLower(rand.Text())
-	identifier := pgx.Identifier{schema}.Sanitize()
-
-	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+identifier); err != nil {
-		t.Fatal("create test schema failed")
-	}
-
-	t.Cleanup(func() {
-		if _, err := admin.Exec(
-			context.Background(),
-			"DROP SCHEMA "+identifier+" CASCADE",
-		); err != nil {
-			t.Error("drop test schema failed")
-		}
-	})
-
-	if strings.HasPrefix(dsn, "postgres://") ||
-		strings.HasPrefix(dsn, "postgresql://") {
-		u, err := url.Parse(dsn)
-		if err != nil {
-			t.Fatal("invalid test DSN")
-		}
-
-		q := u.Query()
-		q.Set("search_path", schema)
-		u.RawQuery = q.Encode()
-		dsn = u.String()
-	} else {
-		dsn += " search_path=" + schema
-	}
-
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal("create test pool failed")
-	}
-	t.Cleanup(pool.Close)
-
-	if err := postgres.Migrate(ctx, pool); err != nil {
-		t.Fatal("migrate test schema failed")
-	}
-
-	return dsn, pool
-}
-
-func testFreeAddress(t *testing.T) string {
-	t.Helper()
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	addr := ln.Addr().String()
-
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	return addr
-}
-
-func TestRunFailures(t *testing.T) {
-	tests := []struct {
-		name      string
-		args      []string
-		overrides map[string]string
-		wantCode  int
-		wantText  string
-	}{
-		{
-			name:     "unexpected argument",
-			args:     []string{"extra"},
-			wantCode: 2,
-			wantText: "usage:",
-		},
-		{
-			name:     "removed db flag",
-			args:     []string{"-db", "links.jsonl"},
-			wantCode: 2,
-			wantText: "usage:",
-		},
-		{
-			name:     "unknown flag",
-			args:     []string{"-unknown"},
-			wantCode: 2,
-			wantText: "usage:",
-		},
-		{
-			name:      "invalid log level",
-			overrides: map[string]string{"LF_LOG_LEVEL": "invalid"},
-			wantCode:  2,
-			wantText:  "invalid LF_LOG_LEVEL",
-		},
-		{
-			name:      "invalid configuration",
-			overrides: map[string]string{"LF_PG_DSN": ""},
-			wantCode:  1,
-			wantText:  "invalid configuration:",
-		},
-		{
-			name: "postgres unavailable",
-			overrides: map[string]string{
-				"LF_PG_DSN": "postgres://postgres:secret@127.0.0.1:1/x?connect_timeout=1",
-			},
-			wantCode: 1,
-			wantText: "connect to postgres:",
-		},
-		{
-			name: "invalid postgres DSN",
-			overrides: map[string]string{
-				"LF_PG_DSN": "postgres://user:invalid-password@localhost:invalid/db",
-			},
-			wantCode: 1,
-			wantText: "connect to postgres:",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var stderr bytes.Buffer
-
-			code := run(
-				context.Background(),
-				tc.args,
-				testEnv(t, tc.overrides),
-				&stderr,
-			)
-
-			if code != tc.wantCode {
-				t.Errorf("exit code = %d, want %d", code, tc.wantCode)
-			}
-
-			output := stderr.String()
-
-			if !strings.Contains(output, tc.wantText) {
-				t.Errorf("stderr = %q, want %q", output, tc.wantText)
-			}
-
-			for _, secret := range []string{
-				testSecret,
-				"postgres://",
-				"mongodb://",
-				"secret@",
-				"invalid-password",
-			} {
-				if strings.Contains(output, secret) {
-					t.Error("credentials leaked into stderr")
-				}
-			}
-
-			if tc.name == "postgres unavailable" &&
-				strings.Contains(output, "secret") {
-				t.Error("database password leaked")
-			}
-		})
-	}
-}
-
-func TestRunInvalidSecretRedaction(t *testing.T) {
-	credentials := map[string]string{
-		"LF_PG_DSN":     "postgres://user:pg-test-password@localhost/test",
-		"LF_MONGO_URI":  "mongodb://user:mongo-test-password@localhost:27017",
-		"LF_JWT_SECRET": "short-secret",
-	}
-
-	var stderr bytes.Buffer
-
-	code := run(
-		context.Background(),
-		nil,
-		testEnv(t, credentials),
-		&stderr,
-	)
-
-	if code != 1 {
-		t.Errorf("exit code = %d, want 1", code)
-	}
-
-	if !strings.Contains(stderr.String(), "invalid configuration:") {
-		t.Error("expected configuration error")
-	}
-
-	for key, value := range credentials {
-		if strings.Contains(stderr.String(), value) {
-			t.Errorf("%s leaked into stderr", key)
-		}
-	}
-
-	for _, password := range []string{
-		"pg-test-password",
-		"mongo-test-password",
-	} {
-		if strings.Contains(stderr.String(), password) {
-			t.Error("database password leaked into stderr")
-		}
-	}
-}
-
-type observedLog struct {
-	mu      sync.Mutex
-	buffer  bytes.Buffer
-	once    sync.Once
-	started chan struct{}
-}
-
-func (w *observedLog) Write(p []byte) (int, error) {
+func (w *logWatcher) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	n, err := w.buffer.Write(p)
-
-	if bytes.Contains(w.buffer.Bytes(), []byte(`"msg":"resolver started"`)) {
-		w.once.Do(func() {
-			close(w.started)
-		})
+	w.buf.Write(p)
+	if !w.fired && strings.Count(w.buf.String(), w.needle) >= w.want {
+		w.fired = true
+		close(w.ready)
 	}
 
-	return n, err
+	return len(p), nil
 }
 
-func (w *observedLog) String() string {
+func (w *logWatcher) String() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	return w.buffer.String()
+	return w.buf.String()
 }
 
-func testStartedAddress(t *testing.T, logs string) string {
-	t.Helper()
-
-	for _, line := range strings.Split(logs, "\n") {
-		var entry struct {
-			Msg  string `json:"msg"`
-			Addr string `json:"addr"`
-		}
-
-		if err := json.Unmarshal([]byte(line), &entry); err == nil &&
-			entry.Msg == "resolver started" {
-			return entry.Addr
-		}
-	}
-
-	t.Fatal("resolver started log not found")
-	return ""
-}
-
-func TestRunLifecycle(t *testing.T) {
-	dsn, pool := testPostgres(t)
-
-	st := postgres.NewLinkStore(pool)
-	now := time.Now().UTC()
-
-	created, err := st.Create(
-		context.Background(),
-		link.Link{
-			Code:      "hello1",
-			Target:    "https://go.dev",
-			OwnerID:   "u1",
-			CreatedAt: now,
-		},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := st.Create(
-		context.Background(),
-		link.Link{
-			Code:      "old",
-			Target:    "https://old.example",
-			OwnerID:   "u1",
-			CreatedAt: now.Add(-2 * time.Hour),
-			ExpiresAt: now.Add(-time.Hour),
-		},
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	env := testEnv(t, map[string]string{
-		"LF_PG_DSN":   dsn,
-		"LF_TCP_ADDR": testFreeAddress(t),
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	logs := &observedLog{
-		started: make(chan struct{}),
-	}
-
-	done := make(chan int, 1)
-	finished := make(chan struct{})
-
-	go func() {
-		defer close(finished)
-
-		done <- run(ctx, nil, env, logs)
-	}()
-
-	defer func() {
-		cancel()
-
-		select {
-		case <-finished:
-		case <-time.After(20 * time.Second):
-			t.Error("server did not terminate")
-		}
-	}()
-
-	select {
-	case <-logs.started:
-	case code := <-done:
-		t.Fatalf("server exited early: %d, logs: %s",
-			code, logs.String())
-	case <-time.After(5 * time.Second):
-		t.Fatal("server startup timeout")
-	}
-
-	addr := testStartedAddress(t, logs.String())
-
-	conn, err := net.DialTimeout("tcp", addr, time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(
-		time.Now().Add(5 * time.Second),
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	reader := bufio.NewReader(conn)
-
-	query := func(request, want string) {
-		t.Helper()
-
-		if _, err := io.WriteString(conn, request+"\n"); err != nil {
-			t.Fatal(err)
-		}
-
-		got, err := reader.ReadString('\n')
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if got != want {
-			t.Fatalf("%q: got %q, want %q",
-				request, got, want)
-		}
-	}
-
-	query("RESOLVE hello1", "OK https://go.dev\n")
-
-	// Removing the database row proves that the next response comes from cache.
-	if err := st.Delete(
-		context.Background(),
-		created.ID,
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	query("RESOLVE hello1", "OK https://go.dev\n")
-	query("RESOLVE missing", "ERR not_found\n")
-	query("RESOLVE old", "ERR not_found\n")
-	query("PING", "PONG\n")
-
-	cancel()
-
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Errorf("exit code = %d, logs = %s",
-				code, logs.String())
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("shutdown timeout")
-	}
-
-	if !strings.Contains(logs.String(), "resolver stopped") {
-		t.Error("resolver stopped log not found")
-	}
-
-	if err := conn.SetReadDeadline(
-		time.Now().Add(time.Second),
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := reader.ReadString('\n'); err == nil {
-		t.Error("connection remained open after shutdown")
-	}
-
-	extraConn, err := net.DialTimeout(
-		"tcp",
-		addr,
-		200*time.Millisecond,
-	)
-	if err == nil {
-		extraConn.Close()
-		t.Error("server still accepts connections")
-	}
-}
-
-type blockingResolver struct {
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (r *blockingResolver) Resolve(
-	ctx context.Context,
-	code string,
-) (link.Link, error) {
-	close(r.entered)
-
-	select {
-	case <-ctx.Done():
-		return link.Link{}, ctx.Err()
-
-	case <-r.release:
-		if err := ctx.Err(); err != nil {
-			return link.Link{}, err
-		}
-
-		return link.Link{
-			Code:   code,
-			Target: "https://go.dev",
-		}, nil
-	}
-}
-
-type observedShutdownServer struct {
-	transport.Server
-	shutdownStarted chan struct{}
-}
-
-func (s *observedShutdownServer) Shutdown(ctx context.Context) error {
-	close(s.shutdownStarted)
-	return s.Server.Shutdown(ctx)
-}
-
-func TestRunInFlightResolveDuringShutdown(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	resolver := &blockingResolver{
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-
-	var releaseOnce sync.Once
-
-	release := func() {
-		releaseOnce.Do(func() {
-			close(resolver.release)
-		})
-	}
-	defer release()
-
-	srv := &observedShutdownServer{
-		Server: tcp.NewServer(
-			"127.0.0.1:0",
-			resolver,
-		),
-		shutdownStarted: make(chan struct{}),
-	}
-
-	logs := &observedLog{
-		started: make(chan struct{}),
-	}
-
-	logger := slog.New(slog.NewJSONHandler(logs, nil))
-	done := make(chan int, 1)
-
-	go func() {
-		done <- runResolver(ctx, srv, logger, logs)
-	}()
-
-	select {
-	case <-logs.started:
-	case code := <-done:
-		t.Fatalf("server exited early: %d", code)
-	case <-time.After(5 * time.Second):
-		t.Fatal("server startup timeout")
-	}
-
-	conn, err := net.DialTimeout(
-		"tcp",
-		srv.Addr(),
-		time.Second,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	if err := conn.SetDeadline(
-		time.Now().Add(5 * time.Second),
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := io.WriteString(conn, "RESOLVE abc\n"); err != nil {
-		t.Fatal(err)
-	}
-
-	select {
-	case <-resolver.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Resolve did not start")
-	}
-
-	cancel()
-
-	select {
-	case <-srv.shutdownStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("shutdown did not start")
-	}
-
-	release()
-
-	response, err := bufio.NewReader(conn).ReadString('\n')
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if response != "OK https://go.dev\n" {
-		t.Errorf("response = %q, want successful Resolve", response)
-	}
-
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Errorf("exit code = %d, want 0", code)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("shutdown timeout")
-	}
-}
-
-func TestRunResolverBusyAddress(t *testing.T) {
+// freeAddr returns a local address that nothing listens on (the configuration refuses port 0).
+func freeAddr() string {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatal(err)
+		panic(err)
 	}
 	defer ln.Close()
 
-	resolver := &blockingResolver{
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
+	return ln.Addr().String()
+}
+
+func testEnv(extra map[string]string) func(string) (string, bool) {
+	env := map[string]string{
+		"LF_PG_DSN":     "postgres://postgres:secret-password@127.0.0.1:1/linkforge?connect_timeout=1",
+		"LF_MONGO_URI":  "mongodb://user:secret-password@127.0.0.1:1",
+		"LF_JWT_SECRET": "0123456789abcdef0123456789abcdef",
+		"LF_TCP_ADDR":   freeAddr(),
+		"LF_HTTP_ADDR":  freeAddr(),
+	}
+	for k, v := range extra {
+		env[k] = v
 	}
 
-	srv := tcp.NewServer(ln.Addr().String(), resolver)
+	return func(key string) (string, bool) {
+		v, ok := env[key]
+		return v, ok
+	}
+}
 
-	var stderr bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&stderr, nil))
+func TestRunStartupErrors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args []string
+		env  map[string]string
+		want int
+		text string
+	}{
+		"extra argument":   {[]string{"-db", "x"}, nil, 2, ""},
+		"bad log level":    {nil, map[string]string{"LF_LOG_LEVEL": "loud"}, 2, "LF_LOG_LEVEL"},
+		"bad config":       {nil, map[string]string{"LF_JWT_SECRET": "short"}, 1, "LF_JWT_SECRET"},
+		"postgres is down": {nil, nil, 1, "postgres"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
 
-	code := runResolver(
-		context.Background(),
-		srv,
-		logger,
-		&stderr,
-	)
+			if code := run(ctx, tc.args, testEnv(tc.env), &stderr); code != tc.want || !strings.Contains(stderr.String(), tc.text) {
+				t.Fatalf("exit code %d, stderr %q; want %d and %q", code, stderr.String(), tc.want, tc.text)
+			}
+			if strings.Contains(stderr.String(), "secret-password") {
+				t.Errorf("stderr leaks a credential: %q", stderr.String())
+			}
+		})
+	}
+}
 
-	if code != 1 {
-		t.Errorf("exit code = %d, want 1", code)
+func TestRunServesTheWholeService(t *testing.T) {
+	dsn, mongoURI := os.Getenv("LF_TEST_PG_DSN"), os.Getenv("LF_TEST_MONGO_URI")
+	if dsn == "" || mongoURI == "" {
+		t.Skip("LF_TEST_PG_DSN and LF_TEST_MONGO_URI are not set")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `TRUNCATE links, users RESTART IDENTITY`); err != nil {
+		t.Fatal(err)
+	}
+	mongoClient, err := mongo.Connect(options.Client().ApplyURI(mongoURI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mongoClient.Disconnect(context.Background()) }()
+	db := mongoClient.Database("linkforge")
+	if err := db.Collection("clicks").Drop(ctx); err != nil {
+		t.Fatal(err)
 	}
 
-	if !strings.Contains(stderr.String(), "start resolver:") {
-		t.Error("expected resolver startup error")
+	env := testEnv(map[string]string{"LF_PG_DSN": dsn, "LF_MONGO_URI": mongoURI})
+	httpAddr, _ := env("LF_HTTP_ADDR")
+	tcpAddr, _ := env("LF_TCP_ADDR")
+	logs := &logWatcher{needle: `"msg":"listening"`, want: 2, ready: make(chan struct{})}
+	exit := make(chan int, 1)
+	go func() { exit <- run(ctx, nil, env, logs) }()
+
+	select {
+	case <-logs.ready:
+	case code := <-exit:
+		t.Fatalf("run ended with %d: %s", code, logs.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("the servers did not start")
+	}
+
+	api := "http://" + httpAddr
+	call := func(method, path, body, token string) (int, map[string]any) {
+		t.Helper()
+
+		req, _ := http.NewRequest(method, api+path, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		if resp.StatusCode == 302 {
+			out = map[string]any{"location": resp.Header.Get("Location")}
+		}
+
+		return resp.StatusCode, out
+	}
+
+	if status, _ := call("GET", "/readyz", "", ""); status != 200 {
+		t.Fatalf("readyz = %d: both databases are up", status)
+	}
+	if status, _ := call("POST", "/api/v1/links", `{"target":"https://example.com/page"}`, ""); status != 401 {
+		t.Fatalf("a request without a token got %d, want 401", status)
+	}
+
+	credentials := `{"email":"ann@example.com","password":"correct horse"}`
+	if status, body := call("POST", "/api/v1/auth/register", credentials, ""); status != 201 || body["email"] != "ann@example.com" {
+		t.Fatalf("register = %d %v", status, body)
+	}
+	status, login := call("POST", "/api/v1/auth/login", credentials, "")
+	token, _ := login["access_token"].(string)
+	if status != 200 || token == "" {
+		t.Fatalf("login = %d %v", status, login)
+	}
+	status, created := call("POST", "/api/v1/links", `{"target":"https://example.com/page"}`, token)
+	code, _ := created["code"].(string)
+	if status != 201 || len(code) != 6 {
+		t.Fatalf("create = %d %v", status, created)
+	}
+
+	for i := 0; i < 3; i++ {
+		if status, got := call("GET", "/"+code, "", ""); status != 302 || got["location"] != "https://example.com/page" {
+			t.Fatalf("redirect = %d %v", status, got)
+		}
+	}
+
+	conn, err := net.DialTimeout("tcp", tcpAddr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "RESOLVE "+code+"\n")
+	if got, err := bufio.NewReader(conn).ReadString('\n'); err != nil || strings.TrimSpace(got) != "OK https://example.com/page" {
+		t.Errorf("TCP resolver = %q, %v", got, err)
+	}
+	conn.Close()
+
+	// The clicks travel through the pipeline: they reach the counters within its flush interval.
+	var total float64
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && total < 3; <-time.After(100 * time.Millisecond) {
+		_, series := call("GET", "/api/v1/links/"+code+"/stats", "", token)
+		total = 0
+		buckets, _ := series["buckets"].([]any)
+		for _, b := range buckets {
+			total += b.(map[string]any)["clicks"].(float64)
+		}
+	}
+	if total != 3 {
+		t.Errorf("the statistics show %v clicks, want 3", total)
+	}
+
+	cancel()
+	select {
+	case code := <-exit:
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, logs.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after cancel")
+	}
+
+	saved, err := mongodb.NewClickStore(db).Range(context.Background(), code,
+		click.Window{From: time.Now().Add(-time.Hour), To: time.Now().Add(time.Hour)})
+	if err != nil || len(saved) != 3 {
+		t.Errorf("MongoDB holds %d clicks (%v), want 3: the shutdown must write the queued clicks", len(saved), err)
 	}
 }

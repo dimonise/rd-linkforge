@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,17 +16,27 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/skskuzan/rd-linkforge/internal/auth"
+	"github.com/skskuzan/rd-linkforge/internal/click"
 	"github.com/skskuzan/rd-linkforge/internal/config"
 	"github.com/skskuzan/rd-linkforge/internal/link"
+	"github.com/skskuzan/rd-linkforge/internal/store/mongodb"
 	"github.com/skskuzan/rd-linkforge/internal/store/postgres"
 	"github.com/skskuzan/rd-linkforge/internal/transport"
+	"github.com/skskuzan/rd-linkforge/internal/transport/rest"
 	"github.com/skskuzan/rd-linkforge/internal/transport/tcp"
 	"github.com/skskuzan/rd-linkforge/pkg/cache"
 	"github.com/skskuzan/rd-linkforge/pkg/shortid"
 )
 
-const shutdownTimeout = 15 * time.Second
+const (
+	shutdownTimeout = 15 * time.Second
+	cacheTTL        = 5 * time.Minute
+	tokenTTL        = 15 * time.Minute
+)
 
 func main() {
 	ctx, stop := signal.NotifyContext(
@@ -93,7 +106,31 @@ func run(
 		return 1
 	}
 
-	lru, err := cache.NewLRU[string, link.Link](cfg.CacheSize)
+	client, err := mongo.Connect(options.Client().ApplyURI(cfg.MongoURI))
+	if err != nil {
+		fmt.Fprintln(stderr, "connect to mongodb: invalid connection configuration")
+		return 1
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := client.Disconnect(closeCtx); err != nil {
+			logger.Error("disconnect mongodb failed")
+		}
+	}()
+
+	if err := client.Ping(ctx, nil); err != nil {
+		fmt.Fprintln(stderr, "connect to mongodb: connection failed")
+		return 1
+	}
+
+	clickStore := mongodb.NewClickStore(client.Database("linkforge"))
+	if err := clickStore.EnsureIndexes(ctx); err != nil {
+		fmt.Fprintln(stderr, "connect to mongodb: index initialization failed")
+		return 1
+	}
+
+	lru, err := cache.NewLRU[string, link.Link](cfg.CacheSize, cache.WithTTL(cacheTTL))
 	if err != nil {
 		fmt.Fprintf(stderr, "create cache: %v\n", err)
 		return 1
@@ -107,43 +144,66 @@ func run(
 		),
 	)
 
-	var srv transport.Server = tcp.NewServer(
-		cfg.TCPAddr,
-		svc,
-		tcp.WithLogger(logger),
-	)
-
-	return runResolver(ctx, srv, logger, stderr)
-}
-
-func runResolver(
-	ctx context.Context,
-	srv transport.Server,
-	logger *slog.Logger,
-	stderr io.Writer,
-) int {
-	if err := srv.Start(context.Background()); err != nil {
-		fmt.Fprintf(stderr, "start resolver: %v\n", err)
+	tokens, err := auth.NewTokens([]byte(cfg.JWTSecret), tokenTTL)
+	if err != nil {
+		fmt.Fprintln(stderr, "create tokens: invalid token configuration")
 		return 1
 	}
+	accounts := auth.NewService(postgres.NewUserStore(pool), tokens)
 
-	logger.Info("resolver started",
-		"addr", srv.Addr(),
-	)
+	counters := click.NewCounters()
+	pipeline := click.NewPipeline(clickStore, click.WithSink(counters))
+	pipeline.Start()
+
+	mac := hmac.New(sha256.New, []byte(cfg.JWTSecret))
+	mac.Write([]byte("ip-hash"))
+	ipHashKey := mac.Sum(nil)
+
+	servers := []transport.Server{
+		tcp.NewServer(cfg.TCPAddr, svc, tcp.WithLogger(logger)),
+		rest.NewServer(cfg.HTTPAddr, svc,
+			rest.WithVerifier(tokens),
+			rest.WithAccounts(accounts),
+			rest.WithIngester(pipeline),
+			rest.WithAggregator(counters),
+			rest.WithIPHashKey(ipHashKey),
+			rest.WithLogger(logger),
+			rest.WithReadiness(func(ctx context.Context) error {
+				return errors.Join(pool.Ping(ctx), client.Ping(ctx, nil))
+			}),
+		),
+	}
+
+	shutdown := func(started []transport.Server) error {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+
+		var err error
+		for _, srv := range started {
+			err = errors.Join(err, srv.Shutdown(shutdownCtx))
+		}
+		err = errors.Join(err, pipeline.Shutdown(shutdownCtx))
+		counters.Close()
+		return err
+	}
+
+	for i, srv := range servers {
+		if err := srv.Start(context.Background()); err != nil {
+			fmt.Fprintf(stderr, "start listener: %v\n", err)
+			if err := shutdown(servers[:i]); err != nil {
+				logger.Error("shutdown", "error", err)
+			}
+			return 1
+		}
+		logger.Info("listening", "addr", srv.Addr())
+	}
 
 	<-ctx.Done()
 
-	shutdownCtx, cancel := context.WithTimeout(
-		context.Background(),
-		shutdownTimeout,
-	)
-	defer cancel()
-
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		logger.Error("shutdown resolver", "error", err)
+	if err := shutdown(servers); err != nil {
+		logger.Error("shutdown", "error", err)
 		return 1
 	}
-
-	logger.Info("resolver stopped")
+	logger.Info("stopped")
 	return 0
 }
